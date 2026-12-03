@@ -104,7 +104,7 @@ async function runAssistant() {
   const code   = document.getElementById('asstCode').value.trim();
 
   if (!prompt) {
-    showAsstError('⚠ Please enter a prompt before submitting.');
+    showAsstError('Please enter a prompt before submitting.');
     return;
   }
 
@@ -138,7 +138,7 @@ async function runAssistant() {
       await runAssistantNonStreaming(prompt, code, startTime, stepInterval);
     } catch(err2) {
       clearInterval(stepInterval);
-      showAsstError('❌ Network error — is the server running?');
+      showAsstError('Network error — is the server running?');
     }
   } finally {
     document.getElementById('asstLoading').classList.remove('show');
@@ -151,7 +151,7 @@ function finalizeAsstOutput(output, modelName, promptTok, outputTok, totalTok, l
   const lineCount = output.split('\n').length;
 
   if (limitPct >= 80) {
-    showAsstError(`⚠ Used ${limitPct}% of ${modelName}'s context window (${totalTok.toLocaleString()} / ${limit.toLocaleString()} tokens). Try shorter code or a model with a larger context window.`);
+    showAsstError(`Used ${limitPct}% of ${modelName}'s context window (${totalTok.toLocaleString()} / ${limit.toLocaleString()} tokens). Try shorter code or a model with a larger context window.`);
   }
 
   // History is saved server-side (in app.py, both /assistant and
@@ -233,7 +233,7 @@ async function runAssistantStreaming(prompt, code, startTime, stepInterval) {
   cursor.remove();
 
   if (sawError || !fullText.trim()) {
-    showAsstError('❌ ' + (sawError || 'Request failed. Check server.'));
+    showAsstError('' + (sawError || 'Request failed. Check server.'));
     return;
   }
 
@@ -265,7 +265,7 @@ async function runAssistantNonStreaming(prompt, code, startTime, stepInterval) {
     clearInterval(stepInterval);
 
     if (!resp.ok || data.error) {
-      showAsstError('❌ ' + (data.error || 'Request failed. Check server.'));
+      showAsstError('' + (data.error || 'Request failed. Check server.'));
       return;
     }
 
@@ -582,12 +582,12 @@ function copyCode() {
 function downloadCode() {
   const el = document.getElementById('correctedCode');
   if (!el) return;
-  const lang = document.getElementById('langHidden').value;
-  const ext  = { python:'py', java:'java', javascript:'js' }[lang] || 'txt';
+  const lang = outputLang || document.getElementById('langHidden').value;
+  const ext  = { python:'py', java:'java', javascript:'js', typescript:'ts', cpp:'cpp', c:'c', go:'go' }[lang] || 'txt';
   const blob = new Blob([el.innerText], { type:'text/plain' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `corrected_code.${ext}`;
+  a.download = (outputLang ? 'converted_code.' : 'corrected_code.') + ext;
   a.click();
 }
 function clearCode() {
@@ -702,22 +702,115 @@ function openConvert() {
 function closeConvert() {
   document.getElementById('convertModal').classList.remove('open');
 }
+let lastConvert = null;   // remembers what was converted, so the small class & main button can redo it
+
+// ── Where the converted code goes: always the SECOND box, never over the first ──
+let correctedOriginal = null;   // the corrected code (in its own language) after an analysis
+let analyzedInput = null;       // the first-box text that analysis was run on
+let outputLang = null;          // language of what the second box holds after a conversion
+(function initOutputState() {
+  const el = document.getElementById('correctedCode');
+  if (el) {
+    correctedOriginal = el.textContent;
+    analyzedInput = document.getElementById('codeInput').value.trim();
+  }
+})();
+
+// If the first box is still the code that was analysed and a corrected version exists, convert the
+// CORRECTED code. If the person pasted something new in the first box, convert that instead.
+function pickConvertSource() {
+  const input = document.getElementById('codeInput').value.trim();
+  if (correctedOriginal && input && input === analyzedInput) {
+    return { code: correctedOriginal.trim(), kind: 'corrected' };
+  }
+  return { code: input, kind: 'input' };
+}
+
+function showInOutputPanel(text, lang) {
+  const panel = document.getElementById('outputPanel');
+  let body = document.getElementById('correctedCode');
+  const actions = panel.querySelector('.panel-actions');
+  if (!body) {                                   // no analysis yet: build the second box
+    const empty = panel.querySelector('.empty-state');
+    if (empty) empty.style.display = 'none';
+    body = document.createElement('div');
+    body.className = 'corrected-body';
+    body.id = 'correctedCode';
+    panel.insertBefore(body, actions);
+  }
+  body.style.display = 'block';
+  body.textContent = text;
+  const diff = document.getElementById('diffView');   if (diff) diff.style.display = 'none';
+  const dbtn = document.getElementById('diffToggleBtn'); if (dbtn) dbtn.style.display = 'none';
+  const badge = panel.querySelector('.optim-badge');  if (badge) badge.style.display = 'none';
+  actions.innerHTML = '<button class="btn btn-lime" onclick="downloadCode()" style="flex:1">⬇ Download Converted Code</button>';
+  document.getElementById('outputTitle').textContent = '✦ Converted Code · ' + lang;
+  outputLang = lang;
+}
+
+async function convertRequest(code, from, to, mode) {
+  const payload = { code, from_lang: from, to_lang: to };
+  if (mode) payload.mode = mode;          // no mode = automatic (the AI/server decides)
+  const resp = await fetch('/convert', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return await resp.json();
+}
+
+// Small button in the second box: adds or removes the class & main wrapper on request.
+function updateBoilerBtn(mode) {
+  const btn = document.getElementById('boilerBtn');
+  if (!btn) return;
+  const isFull = mode === 'full';
+  btn.dataset.mode = isFull ? 'full' : 'snippet';
+  btn.textContent = isFull ? '− Remove class & main' : '+ Add class & main';
+  btn.title = isFull ? 'Convert again without the class / main wrapper'
+                     : 'Convert again as a complete program with class / main';
+  btn.disabled = false;
+  btn.style.display = '';
+}
+
+async function toggleBoilerplate() {
+  if (!lastConvert) return;
+  const btn = document.getElementById('boilerBtn');
+  const want = btn.dataset.mode === 'full' ? 'snippet' : 'full';
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⟳ Converting...';
+  try {
+    const data = await convertRequest(lastConvert.code, lastConvert.from, lastConvert.to, want);
+    if (data.converted) {
+      showInOutputPanel(data.converted, lastConvert.to);
+      updateBoilerBtn(data.mode);
+      return;
+    }
+    btn.textContent = 'Failed, try again';
+  } catch (err) {
+    btn.textContent = 'Failed, try again';
+  }
+  btn.disabled = false;
+  setTimeout(() => { btn.textContent = label; }, 2000);
+}
+
 async function doConvert() {
   const from = document.getElementById('convertFrom').value;
   const to   = document.getElementById('convertTo').value;
-  const code = document.getElementById('codeInput').value.trim();
+  const picked = pickConvertSource();
+  const code = picked.code;
   const status = document.getElementById('convertStatus');
   const btn = document.getElementById('convertBtn');
 
   if (!code) {
     status.style.color = 'var(--rose)';
-    status.textContent = '⚠ Please paste some code in the editor first.';
+    status.textContent = 'Please paste some code in the editor first.';
     status.classList.add('show');
     return;
   }
   if (from === to) {
     status.style.color = 'var(--amber)';
-    status.textContent = '⚠ Source and target language are the same.';
+    status.textContent = 'Source and target language are the same.';
     status.classList.add('show');
     return;
   }
@@ -729,28 +822,22 @@ async function doConvert() {
   status.classList.add('show');
 
   try {
-    const resp = await fetch('/convert', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, from_lang: from, to_lang: to })
-    });
-    const data = await resp.json();
+    const data = await convertRequest(code, from, to);
     if (data.converted) {
-      document.getElementById('codeInput').value = data.converted;
-      syncLines(document.getElementById('codeInput'));
-      updateStats(document.getElementById('codeInput'));
-      setLang(to === 'typescript' ? 'javascript' : (to === 'cpp' || to === 'go' ? 'python' : to));
-      document.getElementById('langHidden').value = to;
-      status.style.color = 'var(--lime)';
-      status.textContent = `✅ Converted successfully from ${from} to ${to}!`;
-      setTimeout(() => closeConvert(), 1400);
-    } else {
-      status.style.color = 'var(--rose)';
-      status.textContent = '❌ Conversion failed: ' + (data.error || 'Unknown error');
+      lastConvert = { code, from, to, kind: picked.kind };
+      showInOutputPanel(data.converted, to);
+      updateBoilerBtn(data.mode);
+      status.classList.remove('show');
+      btn.disabled = false;
+      btn.textContent = '⚡ Convert Code';
+      closeConvert();                     // go straight back to the page
+      return;
     }
+    status.style.color = 'var(--rose)';
+    status.textContent = 'Conversion failed: ' + (data.error || 'Unknown error');
   } catch(err) {
     status.style.color = 'var(--rose)';
-    status.textContent = '❌ Request failed — check server connection.';
+    status.textContent = 'Request failed — check server connection.';
   }
   btn.disabled = false;
   btn.textContent = '⚡ Convert Code';

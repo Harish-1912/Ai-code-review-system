@@ -72,6 +72,24 @@ def robots():
 
 
 
+_ICON_WORDS = [("🔴", "[Critical] "), ("🟡", "[Moderate] "), ("🔵", "[Minor] "),
+               ("🟢", ""), ("✅", ""), ("❌", ""), ("⚠️", ""), ("⚠", ""), ("🧠", "")]
+
+
+@app.template_filter("plain_icons")
+def plain_icons(text):
+    """Shows coloured emoji marks (red/yellow/blue circles, ticks, crosses) as plain words,
+    for display only. The raw text is unchanged, so the severity counts still work."""
+    if not text:
+        return text
+    lines = []
+    for line in str(text).split("\n"):
+        for icon, word in _ICON_WORDS:
+            line = line.replace(icon, word)
+        lines.append(re.sub(r"[ \t]{2,}", " ", line).strip())
+    return "\n".join(lines)
+
+
 def _count_by_severity(faults_text: str):
     if not faults_text:
         return 0, 0, 0
@@ -116,6 +134,52 @@ def index():
     return render_template("index.html", code=code, lang=lang, result=result, lang_ext=lang_ext)
 
 
+def _is_standalone_program(code: str, lang: str) -> bool:
+    """True when the pasted code is a whole runnable program (it has statements that run by
+    themselves, or an entry point). False when it is only a part: functions, a class, imports."""
+    lang = (lang or "").lower()
+    if lang == "python":
+        import ast
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return False                     # cannot tell -> treat as a part, add no boilerplate
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                                 ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)):
+                continue
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+                continue                     # a docstring
+            return True                      # print(...), a loop, an if ... runs on its own
+        return False
+    if lang == "java":
+        return bool(re.search(r"static\s+void\s+main\s*\(", code))
+    if lang in ("c", "cpp"):
+        return bool(re.search(r"\bmain\s*\(", code))
+    if lang == "go":
+        return bool(re.search(r"func\s+main\s*\(", code))
+    if lang in ("javascript", "typescript"):
+        defs = re.compile(r"^(function\b|async\s+function\b|class\b|const\b|let\b|var\b|import\b|export\b|//|/\*|\*|\}|\)|\]|@)")
+        runs = re.compile(r"^(console\.|for\b|if\b|while\b|switch\b|try\b|[A-Za-z_$][\w$.]*\s*\()")
+        for line in code.splitlines():
+            if line and not line[0].isspace() and not defs.match(line) and runs.match(line):
+                return True
+        return False
+    return False
+
+
+_FULL_RULE = """- The result must be a COMPLETE program that compiles and runs exactly as given, not just loose statements:
+  Java -> put everything inside "public class Main" with "public static void main(String[] args)";
+  C -> include the needed #include lines and "int main(void)";
+  C++ -> include the needed #include lines and "int main()";
+  C# -> "class Program" with "static void Main()"; Go -> "package main" with "func main()".
+  Python and JavaScript may stay as top-level statements."""
+
+_SNIPPET_RULE = """- Convert ONLY the code that was given. Do NOT add a class wrapper, a main method/function, a package
+  line, or any other boilerplate that is not in the original: the person will paste your result into their
+  own project. Keep functions as functions and loose statements as loose statements."""
+
+
 @app.route("/convert", methods=["POST"])
 @limiter.limit("20 per minute")
 def convert_code():
@@ -125,6 +189,12 @@ def convert_code():
         code      = data.get("code", "")
         from_lang = data.get("from_lang", "python")
         to_lang   = data.get("to_lang", "javascript")
+        mode      = data.get("mode", "auto")      # auto | full | snippet
+
+        if mode not in ("auto", "full", "snippet"):
+            mode = "auto"
+        if mode == "auto":
+            mode = "full" if _is_standalone_program(code, from_lang) else "snippet"
 
         if not code.strip():
             return jsonify({"error": "No code provided"}), 400
@@ -145,6 +215,7 @@ Rules:
 - If a third-party dependency is truly unavoidable, add a single-line comment directly above the
   import stating the exact package/artifact needed (e.g. "// requires: com.fasterxml.jackson.core:jackson-databind:2.17.0").
 - Add only the imports/packages actually needed for the code to compile and run as-is.
+{_FULL_RULE if mode == 'full' else _SNIPPET_RULE}
 - Do NOT include any language tags or markdown."""
 
         user = f"""Convert this {from_lang} code to {to_lang}:
@@ -159,7 +230,7 @@ Return ONLY the {to_lang} code:"""
             for fence in ["```" + to_lang, "```python", "```java", "```javascript", "```typescript", "```cpp", "```go", "```"]:
                 result = result.replace(fence, "")
             result = result.strip()
-            return jsonify({"converted": result})
+            return jsonify({"converted": result, "mode": mode})
         else:
             return jsonify({"error": "Conversion failed — Groq unavailable"}), 500
 
